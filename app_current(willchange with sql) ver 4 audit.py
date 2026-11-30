@@ -69,7 +69,7 @@ def find_local_file(candidates: List[str]) -> Optional[str]:
             return p
     return None
 
-LOCAL_BOM_PATH = find_local_file(["BOM_30THOCT_UPDATED.parquet"])
+LOCAL_BOM_PATH = find_local_file(["BOM_30thnov930am.parquet"])
 LOCAL_LX02_PATH = find_local_file(["lx02.csv", "LX02.csv", "LX02.CSV", "lx02.xlsx", "LX02.xlsx", "lx02.xls", "LX02.xls", "LMAO - Data.csv"])
 LOCAL_STO_PATH = find_local_file(["sto.csv", "STO.csv", "open_sto.csv", "open_sto.xlsx", "sto.xlsx", "SIT sep 13 pm.xlsx"])
 
@@ -935,7 +935,7 @@ def process_lx02_master(lx02_raw: pd.DataFrame) -> Tuple[Dict[str, str], Dict[st
 # ---------------------------------------------------------
 def extract_batches_from_text(raw_text: str) -> List[dict]:
     pattern = re.compile(
-        r"([A-Za-z0-9_\-\/]+)\s+(HOLD|PLAN|RUNNING|WIP|ACTIVE)\s+(Line[\s_]\d+|\S+)\s+(\d+)\s+(\d+)\s+(\d+)",
+        r"([A-Za-z0-9_\-\/]+)\s+(HOLD|PLAN|RUNNING|AIP|ACTIVE)\s+(Line[\s_]\d+|\S+)\s+(\d+|-)\s+(\d+|-)\s+(\d+)",
         re.IGNORECASE,
     )
     records = []
@@ -946,8 +946,8 @@ def extract_batches_from_text(raw_text: str) -> List[dict]:
             "SKUName": sku.strip().upper(),
             "Status": status.strip().upper(),
             "Line": clean_line,
-            "Serial_Start": int(s_start),
-            "Serial_End": int(s_end),
+            "Serial_Start": int(s_start) if s_start.isdigit() else 0,
+            "Serial_End": int(s_end) if s_end.isdigit() else 0,
             "Count": int(count),
         })
     return records
@@ -989,46 +989,35 @@ def select_line_and_fetch(page: Page, line_name: str) -> pd.DataFrame:
                         df_line = df[df["Line"].str.lower() == target_clean]
                         if not df_line.empty:
                             return df_line
-    except Exception:
-        pass
-    return pd.DataFrame()
+    except Exception as exc:
+        raise RuntimeError(f"{line_name} scrape error: {exc}") from exc
+    raise RuntimeError(f"{line_name} returned 0 rows from ScaleX.")
 
 def fetch_all_scalex_data() -> pd.DataFrame:
-    all_batches = []
     with sync_playwright() as p:
         try:
             browser = p.chromium.launch(headless=True, channel="chrome")
         except Exception:
             browser = p.chromium.launch(headless=True)
 
-        page = browser.new_page()
-        page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-        time.sleep(3)
-
         try:
+            page = browser.new_page()
+            page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+            time.sleep(3)
+
             page.evaluate("""() => {
                 const links = Array.from(document.querySelectorAll('a, span'));
                 const target = links.find(el => (el.innerText || '').trim() === 'Plan Sequence');
                 if (target) target.click();
             }""")
             time.sleep(5)
-        except Exception:
-            pass
 
-        df_l1 = select_line_and_fetch(page, "Line_1")
-        if not df_l1.empty:
-            all_batches.append(df_l1)
+            df_l1 = select_line_and_fetch(page, "Line_1")
+            df_l2 = select_line_and_fetch(page, "Line_2")
+        finally:
+            browser.close()
 
-        df_l2 = select_line_and_fetch(page, "Line_2")
-        if not df_l2.empty:
-            all_batches.append(df_l2)
-
-        browser.close()
-
-    if not all_batches:
-        return pd.DataFrame()
-
-    combined_df = pd.concat(all_batches, ignore_index=True)
+    combined_df = pd.concat([df_l1, df_l2], ignore_index=True)
     combined_df.to_csv(CSV_BATCHES, index=False)
     return combined_df
 
@@ -1852,10 +1841,24 @@ def calculate_band2_and_pss_engine(
 # SIDEBAR FILTERS & DATA INGESTION
 # ---------------------------------------------------------
 if "last_sync_timestamp" not in st.session_state:
-    st.session_state["last_sync_timestamp"] = time.time()
+    st.session_state["last_sync_timestamp"] = os.path.getmtime(CSV_BATCHES) if os.path.exists(CSV_BATCHES) else 0.0
 
 time_elapsed = int(time.time() - st.session_state["last_sync_timestamp"])
 seconds_left = max(0, 600 - time_elapsed)
+
+def sync_scalex_plan() -> bool:
+    try:
+        res = fetch_all_scalex_data()
+        st.session_state["batches"] = res
+        st.session_state["last_sync_timestamp"] = time.time()
+        st.session_state["scalex_sync_info"] = f"[SCALEX_LIVE @ {time.strftime('%H:%M:%S')}]"
+        st.session_state["force_recalculate"] = True
+        st.session_state.pop("scalex_sync_error", None)
+        return True
+    except Exception as exc:
+        st.session_state.pop("batches", None)
+        st.session_state["scalex_sync_error"] = str(exc)
+        return False
 
 st.sidebar.header("⚙️ ScaleX & SAP Controls")
 
@@ -1870,24 +1873,14 @@ calc_mode = st.sidebar.selectbox(
 auto_sync_enabled = st.sidebar.checkbox("Enable 10-Min Auto-Sync", value=True)
 
 if auto_sync_enabled and time_elapsed >= 600:
-    st.session_state["last_sync_timestamp"] = time.time()
-    res = fetch_all_scalex_data()
-    if not res.empty:
-        st.session_state["batches"] = res
-        st.session_state["force_recalculate"] = True
+    if sync_scalex_plan():
         st.toast("🔄 ScaleX Plan synced in background!", icon="ℹ️")
 
 if st.sidebar.button("🔄 Sync Live ScaleX Plan (Now)", type="primary"):
     with st.spinner("Connecting to ScaleX Portal at 192.168.201.248..."):
-        st.session_state["last_sync_timestamp"] = time.time()
-        batches_result = fetch_all_scalex_data()
-        if not batches_result.empty:
-            st.session_state["batches"] = batches_result
-            st.sidebar.success(f"Synced {len(batches_result)} batches successfully!")
-        else:
-            st.sidebar.error("Could not reach 192.168.201.248. Checking local CSV.")
-            if os.path.exists(CSV_BATCHES):
-                st.session_state["batches"] = pd.read_csv(CSV_BATCHES)
+        if sync_scalex_plan():
+            st.sidebar.success(f"Synced {len(st.session_state['batches'])} batches successfully!")
+
 
 if st.sidebar.button("🧹 Clear SAP Cache"):
     st.session_state.pop("mb52_df", None)
@@ -1958,14 +1951,22 @@ if uploaded_bom is not None:
 uploaded_plan = st.sidebar.file_uploader("Upload plan_batches.csv (If offline)", type=["csv"])
 if uploaded_plan:
     st.session_state["batches"] = pd.read_csv(uploaded_plan)
+    st.session_state["last_sync_timestamp"] = time.time()
+    st.session_state["scalex_sync_info"] = f"[MANUAL_CSV @ {time.strftime('%H:%M:%S')}]"
+    st.session_state["force_recalculate"] = True
+    st.session_state.pop("scalex_sync_error", None)
     st.sidebar.success("Manual Plan Loaded!")
 
-if "batches" not in st.session_state:
-    if os.path.exists(CSV_BATCHES):
+if "batches" not in st.session_state and "scalex_sync_error" not in st.session_state and os.path.exists(CSV_BATCHES):
+    if (time.time() - os.path.getmtime(CSV_BATCHES)) <= 1800:
         st.session_state["batches"] = pd.read_csv(CSV_BATCHES)
+        st.session_state["scalex_sync_info"] = "[CACHED_CSV <30m]"
     else:
-        st.warning("⚠️ No production plan loaded.")
-        st.stop()
+        st.session_state["scalex_sync_error"] = "Local plan_batches.csv is >30 mins old (stale)."
+
+if st.session_state.get("scalex_sync_error") or "batches" not in st.session_state:
+    st.error(f"🚨 ScaleX Sync Error: {st.session_state.get('scalex_sync_error', 'No production plan loaded.')} — Click 'Sync Live ScaleX Plan (Now)' or upload plan_batches.csv.")
+    st.stop()
 
 batches_df = st.session_state["batches"]
 
@@ -2266,16 +2267,18 @@ mb52_in, cogi_in, sto_in = sap_snapshot.mb52, sap_snapshot.cogi, sap_snapshot.st
 
 bom_for_walk = get_master_bom_df()
 plan_sequences = order_plan_sequences(batches_df)
+fp_cols = [c for c in ["Line", "ScaleX_Sequence_No", "SKUName", "Serial_Start", "Serial_End", "Count"] if c in plan_sequences.columns]
 batch_fingerprint = (
-    frame_fingerprint(plan_sequences[["Line", "ScaleX_Sequence_No", "SKUName", "Count"]])
+    frame_fingerprint(plan_sequences[fp_cols])
     + f"_bom{len(bom_for_walk)}"
 )
 walk_key = f"{sap_snapshot.snapshot_id}|{batch_fingerprint}"
 
+force_new = st.session_state.pop("force_recalculate", False)
 new_walk = (
     "walk_df" not in st.session_state or
     st.session_state.get("walk_key") != walk_key or
-    st.session_state.pop("force_recalculate", False)
+    force_new
 )
 
 write_audit = False
@@ -2284,7 +2287,7 @@ if new_walk:
     with get_db_connection() as conn:
         existing_run_id = (
             find_walk_run(conn, sap_snapshot.snapshot_id, batch_fingerprint)
-            if sap_snapshot.is_complete else None
+            if (sap_snapshot.is_complete and not force_new) else None
         )
         action = walk_action(sap_snapshot.is_complete, existing_run_id)
         walk_df = load_walk_rows(conn, existing_run_id) if action == WALK_REUSE else None
@@ -2385,7 +2388,7 @@ if write_audit:
                 "audit_run_id": run_id,
                 "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "client_ip": get_client_ip(),
-                "calculation_mode": calc_mode,
+                "calculation_mode": f"{calc_mode} {st.session_state.get('scalex_sync_info', '')}".strip(),
                 "line": "All",
                 "sequence_no": seq_num,
                 "sku_name": sku_name,
@@ -2442,7 +2445,7 @@ if write_audit:
                     "audit_run_id": run_id,
                     "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "client_ip": get_client_ip(),
-                    "calculation_mode": calc_mode,
+                    "calculation_mode": f"{calc_mode} {st.session_state.get('scalex_sync_info', '')}".strip(),
                     "line": "All",
                     "sequence_no": 0,
                     "sku_name": "Excluded_Batch",
